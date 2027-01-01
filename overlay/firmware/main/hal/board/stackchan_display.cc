@@ -327,18 +327,7 @@ void StackChanAvatarDisplay::SetupUI()
 
     auto avatar = std::make_unique<DefaultAvatar>();
     avatar->init(lv_screen_active());
-    avatar->getPanel()->onClick().connect([]() {
-        static uint32_t last_toggle_tick = 0;
-        const uint32_t now               = GetHAL().millis();
-        if (last_toggle_tick != 0 && now - last_toggle_tick < 2000) {
-            return;
-        }
-
-        if (hal_bridge::is_xiaozhi_ready()) {
-            last_toggle_tick = now;
-            hal_bridge::toggle_xiaozhi_chat_state();
-        }
-    });
+    // Full-screen avatar click disabled so only the dedicated corner button toggles chat cleanly
 
     stackchan.attachAvatar(std::move(avatar));
     stackchan.addModifier(std::make_unique<BreathModifier>());
@@ -628,12 +617,20 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     bool is_idle      = false;
     bool is_listening = false;
 
+    bool need_close_after_abort = false;
+
     if (strcmp(status, Lang::Strings::LISTENING) == 0) {
         CancelWakeGreetingUnlocked();
         if (speaking_modifier_id_ >= 0) {
             stackchan.removeModifier(speaking_modifier_id_);
             avatar.mouth().setWeight(0);
             speaking_modifier_id_ = -1;
+        }
+
+        if (pending_end_chat_) {
+            // User tapped "结束" during Speaking/Thinking/Connecting; now in Listening, close channel cleanly.
+            pending_end_chat_      = false;
+            need_close_after_abort = true;
         }
 
         chat_ui_state_ = ChatUiState::Listening;
@@ -644,6 +641,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
 
     } else if (strcmp(status, Lang::Strings::STANDBY) == 0) {
         _is_xiaozhi_ready = true;
+        pending_end_chat_ = false;
         CancelWakeGreetingUnlocked();
 
         if (speaking_modifier_id_ >= 0) {
@@ -717,6 +715,10 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     EnsurePhotoFaceLoadedUnlocked();
     UpdateCornerUiUnlocked();
     UpdatePhotoFaceFrameUnlocked(GetHAL().millis());
+
+    if (need_close_after_abort && hal_bridge::is_xiaozhi_ready()) {
+        hal_bridge::toggle_xiaozhi_chat_state();
+    }
 }
 
 void StackChanAvatarDisplay::ShowNotification(const char* notification, int duration_ms)
@@ -728,13 +730,12 @@ void StackChanAvatarDisplay::InitPhotoFaceOverlayUnlocked()
     lv_obj_t* scr = lv_screen_active();
     ui_font_      = &BUILTIN_TEXT_FONT;
 
-    // Layer 0: Full-screen 320x240 photo face
+    // Layer 0: Full-screen 320x240 photo face (non-clickable so only the dedicated corner button toggles chat)
     photo_face_img_ = lv_image_create(scr);
     lv_obj_set_size(photo_face_img_, width_, height_);
     lv_obj_align(photo_face_img_, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_add_flag(photo_face_img_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(photo_face_img_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(photo_face_img_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_event_cb(photo_face_img_, PhotoFaceClickCb, LV_EVENT_CLICKED, this);
 
     // Layer 0.5: Tiny PSRAM-cached mouth patch (64x40) for zero-stutter lip-sync
     mouth_patch_img_ = lv_image_create(scr);
@@ -818,25 +819,29 @@ void StackChanAvatarDisplay::InitPhotoFaceOverlayUnlocked()
     lv_obj_set_style_radius(thinking_dot_2_, LV_RADIUS_CIRCLE, 0);
     lv_obj_add_flag(thinking_dot_2_, LV_OBJ_FLAG_HIDDEN);
 
-    // Layer 1 (Bottom-Left): Persistent translucent "结束" button
+    // Layer 1 (Bottom-Left): Dedicated "叫醒喵" / "结束" button with fixed min-width & generous touch area
     end_btn_ = lv_obj_create(scr);
     lv_obj_set_size(end_btn_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_align(end_btn_, LV_ALIGN_BOTTOM_LEFT, 8, -8);
+    lv_obj_set_style_min_width(end_btn_, 88, 0);
+    lv_obj_align(end_btn_, LV_ALIGN_BOTTOM_LEFT, 10, -10);
     lv_obj_remove_flag(end_btn_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(end_btn_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(end_btn_, 18);
     lv_obj_set_style_bg_color(end_btn_, lv_color_hex(0x1E293B), 0);
-    lv_obj_set_style_bg_opa(end_btn_, 195, 0);
+    lv_obj_set_style_bg_opa(end_btn_, 210, 0);
+    lv_obj_set_style_bg_opa(end_btn_, 255, LV_STATE_PRESSED);
     lv_obj_set_style_border_width(end_btn_, 0, 0);
     lv_obj_set_style_radius(end_btn_, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_pad_left(end_btn_, 12, 0);
-    lv_obj_set_style_pad_right(end_btn_, 12, 0);
-    lv_obj_set_style_pad_top(end_btn_, 4, 0);
-    lv_obj_set_style_pad_bottom(end_btn_, 4, 0);
+    lv_obj_set_style_pad_left(end_btn_, 14, 0);
+    lv_obj_set_style_pad_right(end_btn_, 14, 0);
+    lv_obj_set_style_pad_top(end_btn_, 7, 0);
+    lv_obj_set_style_pad_bottom(end_btn_, 7, 0);
     lv_obj_add_event_cb(end_btn_, EndButtonClickCb, LV_EVENT_CLICKED, this);
     lv_obj_add_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
 
     end_label_ = lv_label_create(end_btn_);
     lv_label_set_text(end_label_, "叫醒喵");
+    lv_obj_center(end_label_);
     lv_obj_set_style_text_color(end_label_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(end_label_, ui_font_, 0);
 
@@ -1177,10 +1182,13 @@ void StackChanAvatarDisplay::TriggerWakeGreetingUnlocked()
     if (wake_greeting_active_ || chat_ui_state_ != ChatUiState::Standby) {
         return;
     }
-    wake_greeting_active_ = true;
-    face_emotion_         = FaceEmotion::Neutral;
-    speak_mouth_open_     = true;
-    next_speak_toggle_ms_ = GetHAL().millis() + 190;
+    const uint32_t now      = GetHAL().millis();
+    wake_greeting_active_   = true;
+    wake_greeting_start_ms_ = now;
+    pending_end_chat_       = false;
+    face_emotion_           = FaceEmotion::Neutral;
+    speak_mouth_open_       = true;
+    next_speak_toggle_ms_   = now + 190;
 
     // Stop idle sway so wake nod is clean
     auto& stackchan = GetStackChan();
@@ -1196,7 +1204,7 @@ void StackChanAvatarDisplay::TriggerWakeGreetingUnlocked()
     }
 
     UpdateCornerUiUnlocked();
-    UpdatePhotoFaceFrameUnlocked(GetHAL().millis());
+    UpdatePhotoFaceFrameUnlocked(now);
 
     hal_bridge::app_play_sound(OGG_WAKE_CAT);
     if (wake_timer_ != nullptr) {
@@ -1255,54 +1263,48 @@ void StackChanAvatarDisplay::PhotoFaceAnimTimerCb(lv_timer_t* timer)
     }
 }
 
-void StackChanAvatarDisplay::PhotoFaceClickCb(lv_event_t* e)
-{
-    auto* self = static_cast<StackChanAvatarDisplay*>(lv_event_get_user_data(e));
-    if (self == nullptr) {
-        return;
-    }
-    static uint32_t last_toggle_tick = 0;
-    const uint32_t now               = GetHAL().millis();
-    if (last_toggle_tick != 0 && now - last_toggle_tick < 1200) {
-        return;
-    }
-    if (!hal_bridge::is_xiaozhi_ready() || self->chat_ui_state_ == ChatUiState::Connecting) {
-        return;
-    }
-    last_toggle_tick = now;
-    if (self->chat_ui_state_ == ChatUiState::Standby && !self->wake_greeting_active_) {
-        self->TriggerWakeGreetingUnlocked();
-    } else if (self->wake_greeting_active_) {
-        self->CancelWakeGreetingUnlocked();
-        self->UpdateCornerUiUnlocked();
-        self->UpdatePhotoFaceFrameUnlocked(now);
-    } else {
-        hal_bridge::toggle_xiaozhi_chat_state();
-    }
-}
-
 void StackChanAvatarDisplay::EndButtonClickCb(lv_event_t* e)
 {
     auto* self = static_cast<StackChanAvatarDisplay*>(lv_event_get_user_data(e));
     if (self == nullptr) {
         return;
     }
-    static uint32_t last_btn_tick = 0;
-    const uint32_t now            = GetHAL().millis();
-    if (last_btn_tick != 0 && now - last_btn_tick < 600) {
+    const uint32_t now = GetHAL().millis();
+    if (self->last_ui_click_ms_ != 0 && now - self->last_ui_click_ms_ < 700) {
         return;
     }
     if (!hal_bridge::is_xiaozhi_ready() || self->chat_ui_state_ == ChatUiState::Connecting) {
         return;
     }
-    last_btn_tick = now;
+
     if (self->chat_ui_state_ == ChatUiState::Standby && !self->wake_greeting_active_) {
+        self->last_ui_click_ms_ = now;
         self->TriggerWakeGreetingUnlocked();
-    } else if (self->wake_greeting_active_) {
+        return;
+    }
+
+    if (self->wake_greeting_active_) {
+        // Guard first 500ms against capacitive touch bounce accidentally cancelling wake greeting
+        if (now - self->wake_greeting_start_ms_ < 500) {
+            return;
+        }
+        self->last_ui_click_ms_ = now;
+        self->pending_end_chat_ = false;
         self->CancelWakeGreetingUnlocked();
         self->UpdateCornerUiUnlocked();
         self->UpdatePhotoFaceFrameUnlocked(now);
+        return;
+    }
+
+    self->last_ui_click_ms_ = now;
+    if (self->chat_ui_state_ == ChatUiState::Listening) {
+        // Listening -> ToggleChatState immediately closes audio channel & returns to Standby
+        self->pending_end_chat_ = false;
+        hal_bridge::toggle_xiaozhi_chat_state();
     } else {
+        // Speaking / Thinking -> first ToggleChatState aborts TTS into Listening;
+        // pending_end_chat_ then closes the audio channel immediately on SetStatus(LISTENING)
+        self->pending_end_chat_ = true;
         hal_bridge::toggle_xiaozhi_chat_state();
     }
 }

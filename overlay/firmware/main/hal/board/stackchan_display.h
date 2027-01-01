@@ -90,6 +90,9 @@ private:
     uint32_t next_speak_toggle_ms_      = 0;
     bool speak_mouth_open_              = false;
     bool wake_greeting_active_          = false;
+    uint32_t wake_greeting_start_ms_    = 0;
+    bool pending_end_chat_              = false;
+    uint32_t last_ui_click_ms_          = 0;
     uint32_t last_emotion_motion_ms_    = 0;
 
     void CreateIdleMotionModifier();
@@ -105,7 +108,6 @@ private:
     void OnWakeTimerFired();
     void OnPhotoFaceAnimTick();
     static void PhotoFaceAnimTimerCb(lv_timer_t* timer);
-    static void PhotoFaceClickCb(lv_event_t* e);
     static void EndButtonClickCb(lv_event_t* e);
 
 protected:
