@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert 6 skin images into 320x240 LVGL v9 RGB565 .bin files for StackChan assets."""
+"""Convert up to 9 skin images into 320x240 LVGL v9 RGB565 .bin files + 64x40 mouth patch."""
 
 from __future__ import annotations
 
@@ -13,10 +13,15 @@ LV_IMAGE_HEADER_MAGIC = 0x19
 LV_COLOR_FORMAT_RGB565 = 0x12
 TARGET_W = 320
 TARGET_H = 240
-STRIDE = TARGET_W * 2
+
+# Seamless mouth patch bounding box (encloses neutral<->speaking mouth diff with >=12px margin)
+MOUTH_PATCH_X = 128
+MOUTH_PATCH_Y = 180
+MOUTH_PATCH_W = 64
+MOUTH_PATCH_H = 40
 
 REQUIRED_FACES = ("neutral",)
-OPTIONAL_FACES = ("blink", "speaking", "happy", "thinking", "sad")
+OPTIONAL_FACES = ("blink", "speaking", "happy", "thinking", "sad", "cool", "angry", "wink")
 ALL_FACES = REQUIRED_FACES + OPTIONAL_FACES
 EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 
@@ -49,21 +54,22 @@ def fit_cover_4x3(img: Image.Image) -> Image.Image:
     return rgb
 
 
-def encode_lvgl9_rgb565(img: Image.Image) -> bytes:
-    """Pack a 320x240 RGB image into LVGL v9 RGB565 little-endian binary with 12-byte header."""
-    rgb = fit_cover_4x3(img)
+def encode_lvgl9_rgb565_raw(rgb: Image.Image) -> bytes:
+    """Pack an RGB PIL image of arbitrary size into LVGL v9 RGB565 LE binary with 12-byte header."""
+    w, h = rgb.size
+    stride = w * 2
     header = struct.pack(
         "<BBHHHHH",
         LV_IMAGE_HEADER_MAGIC,
         LV_COLOR_FORMAT_RGB565,
         0,
-        TARGET_W,
-        TARGET_H,
-        STRIDE,
+        w,
+        h,
+        stride,
         0,
     )
     raw = rgb.tobytes()
-    out = bytearray(len(header) + TARGET_W * TARGET_H * 2)
+    out = bytearray(len(header) + w * h * 2)
     out[: len(header)] = header
     pos = len(header)
     for i in range(0, len(raw), 3):
@@ -75,6 +81,19 @@ def encode_lvgl9_rgb565(img: Image.Image) -> bytes:
         out[pos + 1] = (val >> 8) & 0xFF
         pos += 2
     return bytes(out)
+
+
+def encode_lvgl9_rgb565(img: Image.Image) -> bytes:
+    """Pack a 320x240 RGB image into LVGL v9 RGB565 little-endian binary with 12-byte header."""
+    return encode_lvgl9_rgb565_raw(fit_cover_4x3(img))
+
+
+def encode_mouth_patch(img: Image.Image) -> bytes:
+    """Crop the speaking mouth patch (64x40 at 128,180) so lip-sync avoids 153KB full-screen redraws."""
+    rgb = fit_cover_4x3(img).crop(
+        (MOUTH_PATCH_X, MOUTH_PATCH_Y, MOUTH_PATCH_X + MOUTH_PATCH_W, MOUTH_PATCH_Y + MOUTH_PATCH_H)
+    )
+    return encode_lvgl9_rgb565_raw(rgb)
 
 
 def pack_skin(skin_dir: pathlib.Path, output_dir: pathlib.Path) -> list[pathlib.Path]:
@@ -95,13 +114,19 @@ def pack_skin(skin_dir: pathlib.Path, output_dir: pathlib.Path) -> list[pathlib.
             continue
         with Image.open(src) as img:
             blob = encode_lvgl9_rgb565(img)
+            mouth_blob = encode_mouth_patch(img) if name == "speaking" else None
         dst = output_dir / f"face_{name}.bin"
         dst.write_bytes(blob)
         written.append(dst)
         print(f"[pack_avatar_skin] {src.name} -> {dst.name} ({len(blob)} bytes)")
+        if mouth_blob is not None:
+            mouth_dst = output_dir / "face_mouth_open.bin"
+            mouth_dst.write_bytes(mouth_blob)
+            written.append(mouth_dst)
+            print(f"[pack_avatar_skin] {src.name} (mouth crop) -> {mouth_dst.name} ({len(mouth_blob)} bytes)")
 
     total_kb = sum(p.stat().st_size for p in written) / 1024
-    print(f"[pack_avatar_skin] Packed {len(written)} frame(s), total {total_kb:.1f} KB")
+    print(f"[pack_avatar_skin] Packed {len(written)} asset(s), total {total_kb:.1f} KB")
     return written
 
 

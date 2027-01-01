@@ -6,10 +6,12 @@
 #include "stackchan_display.h"
 #include <esp_log.h>
 #include <esp_err.h>
+#include <esp_heap_caps.h>
 #include <esp_lvgl_port.h>
 #include <esp_psram.h>
 #include <vector>
 #include <cstring>
+#include <string_view>
 #include <src/misc/cache/lv_cache.h>
 #include <settings.h>
 #include <lvgl.h>
@@ -24,6 +26,16 @@ using namespace stackchan;
 using namespace stackchan::avatar;
 
 #define TAG "StackChanAvatarDisplay"
+
+extern const char ogg_wake_cat_start[] asm("_binary_wake_cat_ogg_start");
+extern const char ogg_wake_cat_end[] asm("_binary_wake_cat_ogg_end");
+static const std::string_view OGG_WAKE_CAT{
+    ogg_wake_cat_start,
+    static_cast<size_t>(ogg_wake_cat_end - ogg_wake_cat_start)};
+
+static constexpr int32_t kMouthPatchX      = 128;
+static constexpr int32_t kMouthPatchY      = 180;
+static constexpr uint64_t kWakeMicDelayUs  = 1600ULL * 1000ULL;  // 1.40s wake_cat.ogg + 200ms echo guard
 
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
@@ -121,8 +133,8 @@ StackChanAvatarDisplay::StackChanAvatarDisplay(esp_lcd_panel_io_handle_t panel_i
 
     ESP_LOGI(TAG, "Initialize LVGL port");
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    // port_cfg.task_priority   = 20;
-    port_cfg.task_priority = 3;
+    // Keep LVGL below audio decode priority on Core 1 so UI redraws never starve Opus playback
+    port_cfg.task_priority = 2;
 #if CONFIG_SOC_CPU_CORES_NUM > 1
     port_cfg.task_affinity = 1;
 #endif
@@ -181,6 +193,21 @@ StackChanAvatarDisplay::StackChanAvatarDisplay(esp_lcd_panel_io_handle_t panel_i
     };
     esp_timer_create(&preview_timer_args, &preview_timer_);
 
+    esp_timer_create_args_t wake_timer_args = {
+        .callback =
+            [](void* arg) {
+                auto* self = static_cast<StackChanAvatarDisplay*>(arg);
+                if (self != nullptr) {
+                    self->OnWakeTimerFired();
+                }
+            },
+        .arg                   = this,
+        .dispatch_method       = ESP_TIMER_TASK,
+        .name                  = "wake_cat_timer",
+        .skip_unhandled_events = true,
+    };
+    esp_timer_create(&wake_timer_args, &wake_timer_);
+
     // Create boot logo label if not warm boot
     if (GetHAL().getWarmRebootTarget() < 0) {
         ESP_LOGI(TAG, "Create boot logo label");
@@ -203,6 +230,11 @@ StackChanAvatarDisplay::~StackChanAvatarDisplay()
     if (preview_timer_ != nullptr) {
         esp_timer_stop(preview_timer_);
         esp_timer_delete(preview_timer_);
+    }
+    if (wake_timer_ != nullptr) {
+        esp_timer_stop(wake_timer_);
+        esp_timer_delete(wake_timer_);
+        wake_timer_ = nullptr;
     }
 
     {
@@ -231,6 +263,10 @@ StackChanAvatarDisplay::~StackChanAvatarDisplay()
             lv_obj_del(status_pill_);
             status_pill_ = nullptr;
         }
+        if (mouth_patch_img_ != nullptr) {
+            lv_obj_del(mouth_patch_img_);
+            mouth_patch_img_ = nullptr;
+        }
         if (photo_face_img_ != nullptr) {
             lv_obj_del(photo_face_img_);
             photo_face_img_ = nullptr;
@@ -238,6 +274,10 @@ StackChanAvatarDisplay::~StackChanAvatarDisplay()
         if (preview_image_ != nullptr) {
             lv_obj_del(preview_image_);
             preview_image_ = nullptr;
+        }
+        if (mouth_patch_ram_buf_ != nullptr) {
+            heap_caps_free(mouth_patch_ram_buf_);
+            mouth_patch_ram_buf_ = nullptr;
         }
     }
 
@@ -368,23 +408,29 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
 
     auto& avatar = stackchan.avatar();
 
-    // Map emotion string to stackchan::Emotion
+    // Map emotion string to stackchan::Emotion + 9-face catgirl avatar
     if (strcmp(emotion, "neutral") == 0) {
         avatar.setEmotion(Emotion::Neutral);
         face_emotion_ = FaceEmotion::Neutral;
-    } else if (strcmp(emotion, "happy") == 0) {
+    } else if (strcmp(emotion, "happy") == 0 || strcmp(emotion, "laughing") == 0 ||
+               strcmp(emotion, "loving") == 0 || strcmp(emotion, "excited") == 0 ||
+               strcmp(emotion, "kissy") == 0) {
         avatar.setEmotion(Emotion::Happy);
         face_emotion_ = FaceEmotion::Happy;
-    } else if (strcmp(emotion, "laughing") == 0) {
+    } else if (strcmp(emotion, "cool") == 0 || strcmp(emotion, "confident") == 0 ||
+               strcmp(emotion, "delicious") == 0 || strcmp(emotion, "silly") == 0) {
         avatar.setEmotion(Emotion::Happy);
-        face_emotion_ = FaceEmotion::Happy;
-    } else if (strcmp(emotion, "angry") == 0) {
+        face_emotion_ = FaceEmotion::Cool;
+    } else if (strcmp(emotion, "angry") == 0 || strcmp(emotion, "mad") == 0 ||
+               strcmp(emotion, "annoyed") == 0) {
         avatar.setEmotion(Emotion::Angry);
-        face_emotion_ = FaceEmotion::Neutral;
-    } else if (strcmp(emotion, "sad") == 0) {
-        avatar.setEmotion(Emotion::Sad);
-        face_emotion_ = FaceEmotion::Sad;
-    } else if (strcmp(emotion, "crying") == 0) {
+        face_emotion_ = FaceEmotion::Angry;
+    } else if (strcmp(emotion, "wink") == 0 || strcmp(emotion, "winking") == 0 ||
+               strcmp(emotion, "funny") == 0 || strcmp(emotion, "playful") == 0 ||
+               strcmp(emotion, "embarrassed") == 0) {
+        avatar.setEmotion(Emotion::Happy);
+        face_emotion_ = FaceEmotion::Wink;
+    } else if (strcmp(emotion, "sad") == 0 || strcmp(emotion, "crying") == 0) {
         avatar.setEmotion(Emotion::Sad);
         face_emotion_ = FaceEmotion::Sad;
     } else if (strcmp(emotion, "sleepy") == 0) {
@@ -394,7 +440,6 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
             avatar.setSpeech("Zzz…");
         }
         is_sleeping_ = true;
-        // avatar.mouth().setWeight(10);
 
         // Stop idle motion
         ESP_LOGW(TAG, "Stop idle motion");
@@ -409,7 +454,9 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
         auto& motion = GetStackChan().motion();
         motion.pitchServo().moveWithSpeed(0, 80);
 
-    } else if (strcmp(emotion, "doubtful") == 0) {
+    } else if (strcmp(emotion, "doubtful") == 0 || strcmp(emotion, "thinking") == 0 ||
+               strcmp(emotion, "confused") == 0 || strcmp(emotion, "surprised") == 0 ||
+               strcmp(emotion, "shocked") == 0) {
         avatar.setEmotion(Emotion::Doubt);
         face_emotion_ = FaceEmotion::Thinking;
     } else {
@@ -419,6 +466,7 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
     }
 
     UpdatePhotoFaceFrameUnlocked(GetHAL().millis());
+    TriggerEmotionMotionUnlocked(face_emotion_);
 
     // Resync blink modifier base eye weights
     auto blink_modifier = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_));
@@ -453,7 +501,11 @@ void StackChanAvatarDisplay::SetChatMessage(const char* role, const char* conten
         if (chat_ui_state_ == ChatUiState::Thinking || chat_ui_state_ == ChatUiState::Listening) {
             chat_ui_state_        = ChatUiState::Speaking;
             speak_mouth_open_     = true;
-            next_speak_toggle_ms_ = GetHAL().millis() + 180;
+            next_speak_toggle_ms_ = GetHAL().millis() + 210;
+            // Enable subtle head motion only once real speech audio starts
+            if (speaking_modifier_id_ < 0) {
+                speaking_modifier_id_ = stackchan.addModifier(std::make_unique<SpeakingModifier>(0, 200, true));
+            }
             UpdateCornerUiUnlocked();
             UpdatePhotoFaceFrameUnlocked(GetHAL().millis());
         }
@@ -577,8 +629,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
     bool is_listening = false;
 
     if (strcmp(status, Lang::Strings::LISTENING) == 0) {
+        CancelWakeGreetingUnlocked();
         if (speaking_modifier_id_ >= 0) {
-            // Start speaking
             stackchan.removeModifier(speaking_modifier_id_);
             avatar.mouth().setWeight(0);
             speaking_modifier_id_ = -1;
@@ -592,15 +644,15 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
 
     } else if (strcmp(status, Lang::Strings::STANDBY) == 0) {
         _is_xiaozhi_ready = true;
+        CancelWakeGreetingUnlocked();
 
         if (speaking_modifier_id_ >= 0) {
-            // Stop speaking
             stackchan.removeModifier(speaking_modifier_id_);
             avatar.mouth().setWeight(0);
             speaking_modifier_id_ = -1;
         }
 
-        is_idle = true;
+        is_idle        = true;
         chat_ui_state_ = ChatUiState::Standby;
         if (!is_sleeping_) {
             face_emotion_ = FaceEmotion::Neutral;
@@ -610,12 +662,10 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         GetHAL().refreshRgb();
 
     } else if (strcmp(status, Lang::Strings::SPEAKING) == 0) {
-        if (speaking_modifier_id_ < 0) {
-            speaking_modifier_id_ = stackchan.addModifier(std::make_unique<SpeakingModifier>(0, 180, false));
-        }
-
+        CancelWakeGreetingUnlocked();
         // Server sends tts start before LLM/MCP/TTS audio actually arrives;
-        // stay in Thinking until sentence_start (SetChatMessage("assistant", ...)) delivers audio.
+        // stay in Thinking (and hold off SpeakingModifier head motion) until
+        // sentence_start (SetChatMessage("assistant", ...)) delivers audio.
         if (chat_ui_state_ != ChatUiState::Speaking) {
             chat_ui_state_ = ChatUiState::Thinking;
         }
@@ -686,6 +736,13 @@ void StackChanAvatarDisplay::InitPhotoFaceOverlayUnlocked()
     lv_obj_add_flag(photo_face_img_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(photo_face_img_, PhotoFaceClickCb, LV_EVENT_CLICKED, this);
 
+    // Layer 0.5: Tiny PSRAM-cached mouth patch (64x40) for zero-stutter lip-sync
+    mouth_patch_img_ = lv_image_create(scr);
+    lv_obj_set_pos(mouth_patch_img_, kMouthPatchX, kMouthPatchY);
+    lv_obj_remove_flag(mouth_patch_img_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(mouth_patch_img_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(mouth_patch_img_, LV_OBJ_FLAG_HIDDEN);
+
     // Layer 1 (Top-Left): Dark translucent status pill (dot + Chinese label)
     status_pill_ = lv_obj_create(scr);
     lv_obj_set_size(status_pill_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
@@ -714,7 +771,7 @@ void StackChanAvatarDisplay::InitPhotoFaceOverlayUnlocked()
     lv_obj_set_style_bg_opa(status_dot_, LV_OPA_COVER, 0);
 
     status_label_ = lv_label_create(status_pill_);
-    lv_label_set_text(status_label_, "我在听");
+    lv_label_set_text(status_label_, "摸鱼ing");
     lv_obj_set_style_text_color(status_label_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(status_label_, ui_font_, 0);
 
@@ -779,7 +836,7 @@ void StackChanAvatarDisplay::InitPhotoFaceOverlayUnlocked()
     lv_obj_add_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
 
     end_label_ = lv_label_create(end_btn_);
-    lv_label_set_text(end_label_, "启动");
+    lv_label_set_text(end_label_, "叫醒喵");
     lv_obj_set_style_text_color(end_label_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(end_label_, ui_font_, 0);
 
@@ -811,12 +868,37 @@ bool StackChanAvatarDisplay::EnsurePhotoFaceLoadedUnlocked()
         "face_happy.bin",
         "face_thinking.bin",
         "face_sad.bin",
+        "face_cool.bin",
+        "face_angry.bin",
+        "face_wink.bin",
     };
 
     face_imgs_[static_cast<size_t>(FaceId::Neutral)] = neutral;
     for (size_t i = 1; i < static_cast<size_t>(FaceId::Count); ++i) {
-        auto img = assets::get_image(kFaceFiles[i]);
+        auto img      = assets::get_image(kFaceFiles[i]);
         face_imgs_[i] = (img.data != nullptr) ? img : neutral;
+    }
+
+    // Copy tiny 64x40 mouth patch into PSRAM once so speaking lip-sync does zero SPI Flash reads
+    auto mouth = assets::get_image("face_mouth_open.bin");
+    if (mouth.data != nullptr && mouth.data_size > 0 && mouth_patch_img_ != nullptr) {
+        mouth_patch_dsc_ = mouth;
+        uint8_t* buf     = static_cast<uint8_t*>(
+            heap_caps_malloc(mouth.data_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (buf == nullptr) {
+            buf = static_cast<uint8_t*>(heap_caps_malloc(mouth.data_size, MALLOC_CAP_8BIT));
+        }
+        if (buf != nullptr) {
+            std::memcpy(buf, mouth.data, mouth.data_size);
+            mouth_patch_ram_buf_   = buf;
+            mouth_patch_dsc_.data  = buf;
+        }
+        lv_image_set_src(mouth_patch_img_, &mouth_patch_dsc_);
+        lv_obj_set_size(mouth_patch_img_, mouth_patch_dsc_.header.w, mouth_patch_dsc_.header.h);
+        lv_obj_add_flag(mouth_patch_img_, LV_OBJ_FLAG_HIDDEN);
+        mouth_patch_loaded_ = true;
+        ESP_LOGI(TAG, "Mouth patch cached (%u bytes, %s)", static_cast<unsigned>(mouth.data_size),
+                 mouth_patch_ram_buf_ ? "RAM" : "flash");
     }
 
     photo_face_loaded_ = true;
@@ -826,8 +908,11 @@ bool StackChanAvatarDisplay::EnsurePhotoFaceLoadedUnlocked()
     lv_obj_remove_flag(status_pill_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
 
-    // Ensure clean stacking order: photo face -> corner pills -> preview image (when visible)
+    // Ensure clean stacking order: photo face -> mouth patch -> corner pills -> preview image
     lv_obj_move_foreground(photo_face_img_);
+    if (mouth_patch_img_ != nullptr) {
+        lv_obj_move_foreground(mouth_patch_img_);
+    }
     lv_obj_move_foreground(status_pill_);
     lv_obj_move_foreground(thinking_badge_);
     lv_obj_move_foreground(thinking_dot_1_);
@@ -837,7 +922,7 @@ bool StackChanAvatarDisplay::EnsurePhotoFaceLoadedUnlocked()
         lv_obj_move_foreground(preview_image_);
     }
 
-    ESP_LOGI(TAG, "Custom 320x240 photo avatar loaded successfully");
+    ESP_LOGI(TAG, "Custom 320x240 9-face photo avatar loaded successfully");
     return true;
 }
 
@@ -853,6 +938,19 @@ void StackChanAvatarDisplay::SetPhotoFaceUnlocked(FaceId face)
     lv_image_set_src(photo_face_img_, &face_imgs_[static_cast<size_t>(face)]);
 }
 
+void StackChanAvatarDisplay::SetMouthPatchVisibleUnlocked(bool visible)
+{
+    if (!mouth_patch_loaded_ || mouth_patch_img_ == nullptr) {
+        return;
+    }
+    const bool currently_hidden = lv_obj_has_flag(mouth_patch_img_, LV_OBJ_FLAG_HIDDEN);
+    if (visible && currently_hidden) {
+        lv_obj_remove_flag(mouth_patch_img_, LV_OBJ_FLAG_HIDDEN);
+    } else if (!visible && !currently_hidden) {
+        lv_obj_add_flag(mouth_patch_img_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 void StackChanAvatarDisplay::UpdateCornerUiUnlocked()
 {
     if (!photo_face_loaded_ || status_pill_ == nullptr) {
@@ -860,32 +958,37 @@ void StackChanAvatarDisplay::UpdateCornerUiUnlocked()
     }
 
     uint32_t dot_hex = 0x38BDF8;
-    const char* text = "我在听";
+    const char* text = "摸鱼ing";
     bool show_think  = false;
 
-    switch (chat_ui_state_) {
-        case ChatUiState::Listening:
-            dot_hex = 0xFF4D4F;
-            text    = "录音中";
-            break;
-        case ChatUiState::Thinking:
-            dot_hex    = 0xFAAD14;
-            text       = "思考中";
-            show_think = true;
-            break;
-        case ChatUiState::Speaking:
-            dot_hex = 0x3B82F6;
-            text    = "说话中";
-            break;
-        case ChatUiState::Standby:
-            dot_hex = 0x38BDF8;
-            text    = "我在听";
-            break;
-        case ChatUiState::Connecting:
-        default:
-            dot_hex = 0x94A3B8;
-            text    = "连接中";
-            break;
+    if (wake_greeting_active_) {
+        dot_hex = 0x3B82F6;
+        text    = "说话中";
+    } else {
+        switch (chat_ui_state_) {
+            case ChatUiState::Listening:
+                dot_hex = 0xFF4D4F;
+                text    = "我在听";
+                break;
+            case ChatUiState::Thinking:
+                dot_hex    = 0xFAAD14;
+                text       = "思考中";
+                show_think = true;
+                break;
+            case ChatUiState::Speaking:
+                dot_hex = 0x3B82F6;
+                text    = "说话中";
+                break;
+            case ChatUiState::Standby:
+                dot_hex = 0x38BDF8;
+                text    = "摸鱼ing";
+                break;
+            case ChatUiState::Connecting:
+            default:
+                dot_hex = 0x94A3B8;
+                text    = "连接中";
+                break;
+        }
     }
 
     lv_obj_set_style_bg_color(status_dot_, lv_color_hex(dot_hex), 0);
@@ -894,9 +997,9 @@ void StackChanAvatarDisplay::UpdateCornerUiUnlocked()
     if (end_btn_ != nullptr && end_label_ != nullptr) {
         if (chat_ui_state_ == ChatUiState::Connecting) {
             lv_obj_add_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
-        } else if (chat_ui_state_ == ChatUiState::Standby) {
+        } else if (chat_ui_state_ == ChatUiState::Standby && !wake_greeting_active_) {
             lv_obj_remove_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text(end_label_, "启动");
+            lv_label_set_text(end_label_, "叫醒喵");
             lv_obj_set_style_bg_color(end_btn_, lv_color_hex(0x2563EB), 0);
             lv_obj_set_style_bg_opa(end_btn_, 220, 0);
         } else {
@@ -925,43 +1028,77 @@ void StackChanAvatarDisplay::UpdatePhotoFaceFrameUnlocked(uint32_t now_ms)
     }
 
     if (is_sleeping_ || face_emotion_ == FaceEmotion::Sleepy) {
+        SetMouthPatchVisibleUnlocked(false);
         SetPhotoFaceUnlocked(FaceId::Blink);
         return;
     }
 
-    if (chat_ui_state_ == ChatUiState::Thinking) {
-        SetPhotoFaceUnlocked(FaceId::Thinking);
-        return;
-    }
-
-    if (chat_ui_state_ == ChatUiState::Speaking) {
-        if (face_emotion_ == FaceEmotion::Happy) {
-            SetPhotoFaceUnlocked(FaceId::Happy);
-            return;
-        }
-        if (face_emotion_ == FaceEmotion::Sad) {
-            SetPhotoFaceUnlocked(FaceId::Sad);
-            return;
-        }
+    // Local 0.1s wake greeting ("叫本喵什么事") uses lightweight mouth patch
+    if (wake_greeting_active_) {
+        SetPhotoFaceUnlocked(FaceId::Neutral);
         if (now_ms >= next_speak_toggle_ms_) {
             speak_mouth_open_     = !speak_mouth_open_;
-            next_speak_toggle_ms_ = now_ms + 150 + (esp_random() % 80);
+            next_speak_toggle_ms_ = now_ms + 190 + (esp_random() % 70);
         }
-        SetPhotoFaceUnlocked(speak_mouth_open_ ? FaceId::Speaking : FaceId::Neutral);
+        if (mouth_patch_loaded_) {
+            SetMouthPatchVisibleUnlocked(speak_mouth_open_);
+        } else {
+            SetPhotoFaceUnlocked(speak_mouth_open_ ? FaceId::Speaking : FaceId::Neutral);
+        }
         return;
     }
 
-    // Standby / Listening: explicit strong emotion or natural random blink
-    if (face_emotion_ == FaceEmotion::Happy) {
-        SetPhotoFaceUnlocked(FaceId::Happy);
-        return;
-    }
-    if (face_emotion_ == FaceEmotion::Sad) {
-        SetPhotoFaceUnlocked(FaceId::Sad);
-        return;
-    }
-    if (face_emotion_ == FaceEmotion::Thinking) {
+    if (chat_ui_state_ == ChatUiState::Thinking) {
+        SetMouthPatchVisibleUnlocked(false);
         SetPhotoFaceUnlocked(FaceId::Thinking);
+        return;
+    }
+
+    auto resolve_emotion_face = [this]() -> FaceId {
+        switch (face_emotion_) {
+            case FaceEmotion::Happy:
+                return FaceId::Happy;
+            case FaceEmotion::Sad:
+                return FaceId::Sad;
+            case FaceEmotion::Cool:
+                return FaceId::Cool;
+            case FaceEmotion::Angry:
+                return FaceId::Angry;
+            case FaceEmotion::Wink:
+                return FaceId::Wink;
+            case FaceEmotion::Thinking:
+                return FaceId::Thinking;
+            default:
+                return FaceId::Neutral;
+        }
+    };
+
+    if (chat_ui_state_ == ChatUiState::Speaking) {
+        const FaceId emo_face = resolve_emotion_face();
+        if (emo_face != FaceId::Neutral) {
+            SetMouthPatchVisibleUnlocked(false);
+            SetPhotoFaceUnlocked(emo_face);
+            return;
+        }
+        // Neutral/weather speaking: keep 320x240 neutral face static and toggle 5KB PSRAM mouth patch only
+        if (now_ms >= next_speak_toggle_ms_) {
+            speak_mouth_open_     = !speak_mouth_open_;
+            next_speak_toggle_ms_ = now_ms + 200 + (esp_random() % 80);
+        }
+        if (mouth_patch_loaded_) {
+            SetPhotoFaceUnlocked(FaceId::Neutral);
+            SetMouthPatchVisibleUnlocked(speak_mouth_open_);
+        } else {
+            SetPhotoFaceUnlocked(speak_mouth_open_ ? FaceId::Speaking : FaceId::Neutral);
+        }
+        return;
+    }
+
+    // Standby / Listening: hide speaking mouth patch; show explicit emotion or natural blink
+    SetMouthPatchVisibleUnlocked(false);
+    const FaceId emo_face = resolve_emotion_face();
+    if (emo_face != FaceId::Neutral) {
+        SetPhotoFaceUnlocked(emo_face);
         return;
     }
 
@@ -990,6 +1127,114 @@ void StackChanAvatarDisplay::UpdatePhotoFaceFrameUnlocked(uint32_t now_ms)
     }
 }
 
+void StackChanAvatarDisplay::TriggerEmotionMotionUnlocked(FaceEmotion emotion)
+{
+    if (emotion == FaceEmotion::Neutral || emotion == FaceEmotion::Sleepy) {
+        return;
+    }
+    const uint32_t now = GetHAL().millis();
+    if (last_emotion_motion_ms_ != 0 && now - last_emotion_motion_ms_ < 1500) {
+        return;
+    }
+
+    auto& motion = GetStackChan().motion();
+    if (motion.isMoving() || motion.isModifyLocked()) {
+        return;
+    }
+
+    last_emotion_motion_ms_ = now;
+    switch (emotion) {
+        case FaceEmotion::Happy:
+            motion.moveWithSpeed((esp_random() % 2) ? 90 : -90, 160, 220);
+            break;
+        case FaceEmotion::Cool:
+            // Smug chin-up + slight side glance
+            motion.moveWithSpeed(110, 200, 200);
+            break;
+        case FaceEmotion::Angry:
+            // Tsundere hmph turn-away
+            motion.moveWithSpeed(-160, 70, 260);
+            break;
+        case FaceEmotion::Wink:
+            // Playful cheeky tilt
+            motion.moveWithSpeed(140, 120, 220);
+            break;
+        case FaceEmotion::Sad:
+            // Droopy head down
+            motion.moveWithSpeed(0, -30, 140);
+            break;
+        case FaceEmotion::Thinking:
+            // Curious slight angle
+            motion.moveWithSpeed(-100, 110, 170);
+            break;
+        default:
+            break;
+    }
+}
+
+void StackChanAvatarDisplay::TriggerWakeGreetingUnlocked()
+{
+    if (wake_greeting_active_ || chat_ui_state_ != ChatUiState::Standby) {
+        return;
+    }
+    wake_greeting_active_ = true;
+    face_emotion_         = FaceEmotion::Neutral;
+    speak_mouth_open_     = true;
+    next_speak_toggle_ms_ = GetHAL().millis() + 190;
+
+    // Stop idle sway so wake nod is clean
+    auto& stackchan = GetStackChan();
+    if (idle_motion_modifier_id_ >= 0) {
+        stackchan.removeModifier(idle_motion_modifier_id_);
+        idle_motion_modifier_id_ = -1;
+        stackchan.removeModifier(idle_expression_modifier_id_);
+        idle_expression_modifier_id_ = -1;
+    }
+    auto& motion = stackchan.motion();
+    if (!motion.isMoving() && !motion.isModifyLocked()) {
+        motion.moveWithSpeed(0, 170, 260);
+    }
+
+    UpdateCornerUiUnlocked();
+    UpdatePhotoFaceFrameUnlocked(GetHAL().millis());
+
+    hal_bridge::app_play_sound(OGG_WAKE_CAT);
+    if (wake_timer_ != nullptr) {
+        esp_timer_stop(wake_timer_);
+        esp_timer_start_once(wake_timer_, kWakeMicDelayUs);
+    } else {
+        wake_greeting_active_ = false;
+        hal_bridge::toggle_xiaozhi_chat_state();
+    }
+}
+
+void StackChanAvatarDisplay::CancelWakeGreetingUnlocked()
+{
+    if (wake_timer_ != nullptr) {
+        esp_timer_stop(wake_timer_);
+    }
+    if (wake_greeting_active_) {
+        wake_greeting_active_ = false;
+        SetMouthPatchVisibleUnlocked(false);
+    }
+}
+
+void StackChanAvatarDisplay::OnWakeTimerFired()
+{
+    bool should_open_mic = false;
+    {
+        DisplayLockGuard lock(this);
+        if (wake_greeting_active_ && chat_ui_state_ == ChatUiState::Standby) {
+            wake_greeting_active_ = false;
+            SetMouthPatchVisibleUnlocked(false);
+            should_open_mic = true;
+        }
+    }
+    if (should_open_mic && hal_bridge::is_xiaozhi_ready()) {
+        hal_bridge::toggle_xiaozhi_chat_state();
+    }
+}
+
 void StackChanAvatarDisplay::OnPhotoFaceAnimTick()
 {
     if (!photo_face_loaded_) {
@@ -1012,14 +1257,26 @@ void StackChanAvatarDisplay::PhotoFaceAnimTimerCb(lv_timer_t* timer)
 
 void StackChanAvatarDisplay::PhotoFaceClickCb(lv_event_t* e)
 {
-    (void)e;
-    static uint32_t last_toggle_tick = 0;
-    const uint32_t now               = GetHAL().millis();
-    if (last_toggle_tick != 0 && now - last_toggle_tick < 2000) {
+    auto* self = static_cast<StackChanAvatarDisplay*>(lv_event_get_user_data(e));
+    if (self == nullptr) {
         return;
     }
-    if (hal_bridge::is_xiaozhi_ready()) {
-        last_toggle_tick = now;
+    static uint32_t last_toggle_tick = 0;
+    const uint32_t now               = GetHAL().millis();
+    if (last_toggle_tick != 0 && now - last_toggle_tick < 1200) {
+        return;
+    }
+    if (!hal_bridge::is_xiaozhi_ready() || self->chat_ui_state_ == ChatUiState::Connecting) {
+        return;
+    }
+    last_toggle_tick = now;
+    if (self->chat_ui_state_ == ChatUiState::Standby && !self->wake_greeting_active_) {
+        self->TriggerWakeGreetingUnlocked();
+    } else if (self->wake_greeting_active_) {
+        self->CancelWakeGreetingUnlocked();
+        self->UpdateCornerUiUnlocked();
+        self->UpdatePhotoFaceFrameUnlocked(now);
+    } else {
         hal_bridge::toggle_xiaozhi_chat_state();
     }
 }
@@ -1035,8 +1292,17 @@ void StackChanAvatarDisplay::EndButtonClickCb(lv_event_t* e)
     if (last_btn_tick != 0 && now - last_btn_tick < 600) {
         return;
     }
-    if (hal_bridge::is_xiaozhi_ready() && self->chat_ui_state_ != ChatUiState::Connecting) {
-        last_btn_tick = now;
+    if (!hal_bridge::is_xiaozhi_ready() || self->chat_ui_state_ == ChatUiState::Connecting) {
+        return;
+    }
+    last_btn_tick = now;
+    if (self->chat_ui_state_ == ChatUiState::Standby && !self->wake_greeting_active_) {
+        self->TriggerWakeGreetingUnlocked();
+    } else if (self->wake_greeting_active_) {
+        self->CancelWakeGreetingUnlocked();
+        self->UpdateCornerUiUnlocked();
+        self->UpdatePhotoFaceFrameUnlocked(now);
+    } else {
         hal_bridge::toggle_xiaozhi_chat_state();
     }
 }
