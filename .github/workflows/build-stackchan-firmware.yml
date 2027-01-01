@@ -21,6 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:release-v6.1
+    defaults:
+      run:
+        shell: bash
     env:
       UPSTREAM_REPO: https://github.com/m5stack/StackChan.git
       UPSTREAM_SHA: 5832c4816a51861735958ec8332057be32db6083
@@ -32,9 +35,9 @@ jobs:
 
       - name: Install Pillow & validate skin packer
         run: |
-          source /opt/esp/idf/export.sh
-          python3 -m pip install --quiet pillow
-          python3 tools/test_pack_avatar_skin.py
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          python -m pip install --quiet pillow
+          python tools/test_pack_avatar_skin.py
 
       - name: Clone pinned upstream m5stack/StackChan
         run: |
@@ -45,9 +48,9 @@ jobs:
 
       - name: Apply custom firmware overlay & pack skin assets
         run: |
-          source /opt/esp/idf/export.sh
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
           cp -rv overlay/* upstream/
-          python3 tools/pack_avatar_skin.py \
+          python tools/pack_avatar_skin.py \
             --skin "$ACTIVE_SKIN" \
             --skins-root skins \
             --output upstream/firmware/main/assets/assets_bin
@@ -55,12 +58,13 @@ jobs:
       - name: Fetch StackChan sub-repositories & apply patches
         working-directory: upstream/firmware
         run: |
-          python3 ./fetch_repos.py
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          python ./fetch_repos.py
 
       - name: Build ESP32-S3 firmware (ESP-IDF v6.1)
         working-directory: upstream/firmware
         run: |
-          source /opt/esp/idf/export.sh
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
           idf.py set-target esp32s3
           idf.py build
 
