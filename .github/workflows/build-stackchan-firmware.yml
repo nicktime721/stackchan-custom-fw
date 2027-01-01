@@ -73,7 +73,7 @@ jobs:
           mkdir -p dist
           cp upstream/firmware/build/stack-chan.bin dist/stack-chan.bin
           cp upstream/firmware/build/generated_assets.bin dist/generated_assets.bin
-          cp scripts/flash-avatar-firmware.cmd dist/flash-avatar-firmware.cmd
+          sed 's/\r$//; s/$/\r/' scripts/flash-avatar-firmware.cmd > dist/flash-avatar-firmware.cmd
           ls -lh dist/
           APP_SIZE=$(stat -c%s dist/stack-chan.bin)
           ASSETS_SIZE=$(stat -c%s dist/generated_assets.bin)
