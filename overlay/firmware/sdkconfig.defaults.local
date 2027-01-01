@@ -1,0 +1,3 @@
+# Enable Chinese UI strings and CJK font for StackChan AI display
+# CONFIG_LANGUAGE_EN_US is not set
+CONFIG_LANGUAGE_ZH_CN=y

@@ -1,0 +1,86 @@
+name: Build StackChan Custom Firmware
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'skins/**'
+      - 'overlay/**'
+      - 'tools/**'
+      - '.github/workflows/build-stackchan-firmware.yml'
+  workflow_dispatch:
+    inputs:
+      skin:
+        description: 'Skin folder name under skins/'
+        required: true
+        default: 'catgirl'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    env:
+      UPSTREAM_REPO: https://github.com/m5stack/StackChan.git
+      UPSTREAM_SHA: 5832c4816a51861735958ec8332057be32db6083
+      ACTIVE_SKIN: ${{ github.event.inputs.skin || 'catgirl' }}
+
+    steps:
+      - name: Checkout overlay repository
+        uses: actions/checkout@v4
+
+      - name: Install Pillow & validate skin packer
+        run: |
+          source /opt/esp/idf/export.sh
+          python3 -m pip install --quiet pillow
+          python3 tools/test_pack_avatar_skin.py
+
+      - name: Clone pinned upstream m5stack/StackChan
+        run: |
+          git config --global --add safe.directory '*'
+          git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" upstream
+          git -C upstream fetch --depth 1 origin "$UPSTREAM_SHA"
+          git -C upstream checkout "$UPSTREAM_SHA"
+
+      - name: Apply custom firmware overlay & pack skin assets
+        run: |
+          source /opt/esp/idf/export.sh
+          cp -rv overlay/* upstream/
+          python3 tools/pack_avatar_skin.py \
+            --skin "$ACTIVE_SKIN" \
+            --skins-root skins \
+            --output upstream/firmware/main/assets/assets_bin
+
+      - name: Fetch StackChan sub-repositories & apply patches
+        working-directory: upstream/firmware
+        run: |
+          python3 ./fetch_repos.py
+
+      - name: Build ESP32-S3 firmware (ESP-IDF v6.1)
+        working-directory: upstream/firmware
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Verify binary sizes & stage flash package
+        run: |
+          mkdir -p dist
+          cp upstream/firmware/build/stack-chan.bin dist/stack-chan.bin
+          cp upstream/firmware/build/generated_assets.bin dist/generated_assets.bin
+          cp scripts/flash-avatar-firmware.cmd dist/flash-avatar-firmware.cmd
+          ls -lh dist/
+          APP_SIZE=$(stat -c%s dist/stack-chan.bin)
+          ASSETS_SIZE=$(stat -c%s dist/generated_assets.bin)
+          echo "stack-chan.bin = ${APP_SIZE} bytes (max 5177344)"
+          echo "generated_assets.bin = ${ASSETS_SIZE} bytes (max 4194304)"
+          test "$APP_SIZE" -le 5177344
+          test "$ASSETS_SIZE" -le 4194304
+
+      - name: Upload ready-to-flash firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stackchan-firmware-${{ github.event.inputs.skin || 'catgirl' }}
+          path: dist/
+          retention-days: 30
