@@ -448,6 +448,15 @@ void StackChanAvatarDisplay::SetChatMessage(const char* role, const char* conten
             UpdateCornerUiUnlocked();
             UpdatePhotoFaceFrameUnlocked(GetHAL().millis());
         }
+    } else if (role && strcmp(role, "assistant") == 0 && content && content[0] != '\0') {
+        // tts sentence_start fires right as real audio packets begin arriving
+        if (chat_ui_state_ == ChatUiState::Thinking || chat_ui_state_ == ChatUiState::Listening) {
+            chat_ui_state_        = ChatUiState::Speaking;
+            speak_mouth_open_     = true;
+            next_speak_toggle_ms_ = GetHAL().millis() + 180;
+            UpdateCornerUiUnlocked();
+            UpdatePhotoFaceFrameUnlocked(GetHAL().millis());
+        }
     }
 
     if (photo_face_loaded_) {
@@ -605,10 +614,12 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             speaking_modifier_id_ = stackchan.addModifier(std::make_unique<SpeakingModifier>(0, 180, false));
         }
 
-        chat_ui_state_       = ChatUiState::Speaking;
-        speak_mouth_open_    = true;
-        next_speak_toggle_ms_ = GetHAL().millis() + 180;
-        is_sleeping_         = false;
+        // Server sends tts start before LLM/MCP/TTS audio actually arrives;
+        // stay in Thinking until sentence_start (SetChatMessage("assistant", ...)) delivers audio.
+        if (chat_ui_state_ != ChatUiState::Speaking) {
+            chat_ui_state_ = ChatUiState::Thinking;
+        }
+        is_sleeping_ = false;
 
         GetHAL().setRgbColor(0, 0, 0, 50);
         GetHAL().refreshRgb();
@@ -768,7 +779,7 @@ void StackChanAvatarDisplay::InitPhotoFaceOverlayUnlocked()
     lv_obj_add_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
 
     end_label_ = lv_label_create(end_btn_);
-    lv_label_set_text(end_label_, "结束");
+    lv_label_set_text(end_label_, "启动");
     lv_obj_set_style_text_color(end_label_, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(end_label_, ui_font_, 0);
 
@@ -879,6 +890,22 @@ void StackChanAvatarDisplay::UpdateCornerUiUnlocked()
 
     lv_obj_set_style_bg_color(status_dot_, lv_color_hex(dot_hex), 0);
     lv_label_set_text(status_label_, text);
+
+    if (end_btn_ != nullptr && end_label_ != nullptr) {
+        if (chat_ui_state_ == ChatUiState::Connecting) {
+            lv_obj_add_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
+        } else if (chat_ui_state_ == ChatUiState::Standby) {
+            lv_obj_remove_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(end_label_, "启动");
+            lv_obj_set_style_bg_color(end_btn_, lv_color_hex(0x2563EB), 0);
+            lv_obj_set_style_bg_opa(end_btn_, 220, 0);
+        } else {
+            lv_obj_remove_flag(end_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(end_label_, "结束");
+            lv_obj_set_style_bg_color(end_btn_, lv_color_hex(0x1E293B), 0);
+            lv_obj_set_style_bg_opa(end_btn_, 200, 0);
+        }
+    }
 
     if (show_think) {
         lv_obj_remove_flag(thinking_badge_, LV_OBJ_FLAG_HIDDEN);
@@ -1003,7 +1030,13 @@ void StackChanAvatarDisplay::EndButtonClickCb(lv_event_t* e)
     if (self == nullptr) {
         return;
     }
-    if (hal_bridge::is_xiaozhi_ready() && self->chat_ui_state_ != ChatUiState::Standby) {
+    static uint32_t last_btn_tick = 0;
+    const uint32_t now            = GetHAL().millis();
+    if (last_btn_tick != 0 && now - last_btn_tick < 600) {
+        return;
+    }
+    if (hal_bridge::is_xiaozhi_ready() && self->chat_ui_state_ != ChatUiState::Connecting) {
+        last_btn_tick = now;
         hal_bridge::toggle_xiaozhi_chat_state();
     }
 }
